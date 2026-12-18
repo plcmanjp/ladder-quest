@@ -32,6 +32,18 @@ async function pruneStaleAssets(cache, html) {
   // 통째로 비우는 편보다 조금 쌓이는 편이 낫다.
   if (referenced.size === 0) return
 
+  // HTML이 부르는 스크립트가 나중에 불러오는 조각(현장 3D 장면, S0032)도 현재다.
+  // 그 이름은 HTML에 없고 스크립트 안에 `./이름.js`로만 적힌다. 캐시에 든 스크립트를
+  // 읽어 그 이름도 남긴다. 못 읽으면 조각을 지우게 되지만, 다음 온라인 접속에서
+  // 다시 받으므로 앱이 깨지지는 않는다.
+  for (const path of Array.from(referenced)) {
+    if (!path.endsWith('.js') || typeof cache.match !== 'function') continue
+    const response = await cache.match(new URL(path, self.location.href).href)
+    if (response === undefined) continue
+    const text = await response.text()
+    for (const m of text.matchAll(/(?:\.\/|assets\/)([\w.-]+\.js)/g)) referenced.add(`assets/${m[1]}`)
+  }
+
   for (const request of await cache.keys()) {
     const path = new URL(request.url).pathname
     const at = path.indexOf('assets/')
