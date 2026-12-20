@@ -1,16 +1,33 @@
 // Ladder Quest 서비스워커 (S0008).
 //
 // 빌드 파이프라인을 타지 않는 정적 파일이다. Vite가 자산 파일명에 내용 해시를
-// 붙이므로 프리캐시 목록을 여기 하드코딩할 수 없다 — 대신 런타임 캐싱으로 채운다.
+// 붙이므로 설치할 때 HTML에서 직접 참조하는 파일만 읽고 나머지는 요청 시 채운다.
 //
 // 전략은 둘이다.
 //   네비게이션(HTML) : network-first — 새 빌드가 다음 접속에서 바로 반영된다
 //   그 외 같은 출처 자산 : cache-first — 파일명이 곧 내용이라 캐시가 항상 맞다
 //
-// 캐시 이름의 버전을 올리면 activate에서 옛 캐시를 전부 지운다.
+// 같은 출처에 있는 다른 Pages 앱의 캐시는 건드리지 않는다.
 
-const CACHE = 'ladder-quest-v1'
-const APP_SHELL = ['./', './index.html', './manifest.webmanifest', './icon.svg']
+const CACHE = 'ladder-quest-v2'
+const ROOT = new URL('./', self.location.href)
+
+// 첫 방문에는 JS를 이미 받은 뒤에 워커가 설치된다. HTML만 저장하면 두 번째
+// 접속이 오프라인일 때 빈 화면이 된다. 진입 파일 저장 후에만 HTML을 교체한다.
+async function cachePage(cache, response) {
+  const html = await response.clone().text()
+  const files = Array.from(
+    html.matchAll(/\b(?:src|href)=["'](?:\.\/)?(assets\/[\w.-]+\.(?:js|css))["']/gi),
+    (m) => m[1],
+  )
+  if (!files.some((path) => path.endsWith('.js'))) throw new Error('Missing app entry')
+  for (const path of new Set(files)) {
+    const url = new URL(path, ROOT).href
+    if (!(await cache.match(url))) await cache.add(url)
+  }
+  await Promise.all(['./', './index.html'].map((path) => cache.put(path, response.clone())))
+  await pruneStaleAssets(cache, html)
+}
 
 /**
  * 이 HTML이 더는 참조하지 않는 자산을 캐시에서 지운다.
@@ -56,8 +73,12 @@ self.addEventListener('install', (event) => {
   event.waitUntil(
     caches
       .open(CACHE)
-      // 셸 중 하나가 실패해도 설치를 막지 않는다. 나머지는 첫 요청에서 채워진다.
-      .then((cache) => Promise.allSettled(APP_SHELL.map((url) => cache.add(url))))
+      .then(async (cache) => {
+        const response = await fetch(ROOT.href, { cache: 'no-cache' })
+        if (response.status !== 200) throw new Error('App shell unavailable')
+        await cachePage(cache, response)
+        await Promise.allSettled([cache.add('./manifest.webmanifest'), cache.add('./icon.svg')])
+      })
       .then(() => self.skipWaiting()),
   )
 })
@@ -66,7 +87,9 @@ self.addEventListener('activate', (event) => {
   event.waitUntil(
     caches
       .keys()
-      .then((keys) => Promise.all(keys.filter((key) => key !== CACHE).map((key) => caches.delete(key))))
+      .then((keys) => Promise.all(keys
+        .filter((key) => /^ladder-quest-v\d+$/.test(key) && key !== CACHE)
+        .map((key) => caches.delete(key))))
       .then(() => self.clients.claim()),
   )
 })
@@ -79,39 +102,34 @@ self.addEventListener('fetch', (event) => {
 
   // 다른 출처는 그대로 통과시킨다. 이 게임은 외부 요청을 하지 않지만,
   // 확장 프로그램 등이 끼어들 때 워커가 개입할 이유가 없다.
-  if (new URL(request.url).origin !== self.location.origin) return
+  if (!request.url.startsWith(ROOT.href)) return
 
   if (request.mode === 'navigate') {
     event.respondWith(
       fetch(request)
         .then((response) => {
-          const copy = response.clone()
-          // 이 응답이 곧 현재 상태다. 캐시에 넣은 뒤 그것이 참조하지 않는
-          // 옛 자산을 같은 자리에서 정리한다.
-          const forPrune = response.clone()
-          event.waitUntil(
-            caches.open(CACHE).then(async (cache) => {
-              await cache.put(request, copy)
-              await pruneStaleAssets(cache, await forPrune.text())
-            }),
-          )
+          if (response.status === 200) {
+            const copy = response.clone()
+            event.waitUntil(caches.open(CACHE).then((cache) => cachePage(cache, copy)))
+          }
           return response
         })
         .catch(() =>
-          caches.match(request).then((hit) => hit ?? caches.match('./index.html')),
+          caches.open(CACHE).then((cache) => cache.match('./index.html')),
         ),
     )
     return
   }
 
   event.respondWith(
-    caches.match(request).then((hit) => {
+    caches.open(CACHE).then(async (cache) => {
+      const hit = await cache.match(request)
       if (hit !== undefined) return hit
       return fetch(request).then((response) => {
         // 부분 응답·오류는 캐시하지 않는다. 다음에 다시 받는 편이 낫다.
         if (response.ok && response.status === 200) {
           const copy = response.clone()
-          caches.open(CACHE).then((cache) => cache.put(request, copy))
+          event.waitUntil(cache.put(request, copy))
         }
         return response
       })
