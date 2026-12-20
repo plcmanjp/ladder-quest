@@ -9,28 +9,95 @@
 //
 // 같은 출처에 있는 다른 Pages 앱의 캐시는 건드리지 않는다.
 
-const CACHE = 'ladder-quest-v2'
+const CACHE = 'ladder-quest-v3'
 const ROOT = new URL('./', self.location.href)
+
+async function validAsset(url, response) {
+  if (response.status !== 200 || response.redirected) return false
+  const path = new URL(url).pathname
+  if (!/\.(js|css)$/.test(path)) return true
+  const type = response.headers.get('Content-Type')?.split(';')[0].trim().toLowerCase()
+  if (path.endsWith('.js') && type !== 'text/javascript' && type !== 'application/javascript') return false
+  if (path.endsWith('.css') && type !== 'text/css') return false
+  // 정적 호스트가 오류 문서를 상태 200과 요청 파일의 MIME으로 돌려줄 수 있다.
+  const text = (await response.clone().text()).trim()
+  if (!text || text.startsWith('<')) return false
+  // 현재 Vite 번들의 시작점과 끝을 확인한다. 오류 문구와 중간에 잘린 파일을 배제한다.
+  if (/\/index-[\w-]+\.js$/.test(path)) {
+    return /document\.querySelector\(["']#app["']\)/.test(text) && /export\s*\{[^{}]+\};?$/.test(text)
+  }
+  if (/\/scene3d-[\w-]+\.js$/.test(path)) return /export\s*\{[^{}]*createScene3d\s*\};?$/.test(text)
+  return true
+}
+
+function pageFiles(html) {
+  return new Set(Array.from(
+    html.matchAll(/\b(?:src|href)=["'](?:\.\/)?(assets\/[\w.-]+\.(?:js|css))["']/gi),
+    (m) => m[1],
+  ))
+}
 
 // 첫 방문에는 JS를 이미 받은 뒤에 워커가 설치된다. HTML만 저장하면 두 번째
 // 접속이 오프라인일 때 빈 화면이 된다. 진입 파일 저장 후에만 HTML을 교체한다.
 async function cachePage(cache, response) {
-  const html = await response.clone().text()
-  const files = Array.from(
-    html.matchAll(/\b(?:src|href)=["'](?:\.\/)?(assets\/[\w.-]+\.(?:js|css))["']/gi),
-    (m) => m[1],
-  )
-  if (!files.some((path) => path.endsWith('.js'))) throw new Error('Missing app entry')
-  for (const path of new Set(files)) {
-    const url = new URL(path, ROOT).href
-    if (!(await cache.match(url))) await cache.add(url)
+  if (response.status !== 200 || response.redirected ||
+      !/^text\/html\s*(;|$)/i.test(response.headers.get('Content-Type'))) {
+    throw new Error('App shell unavailable')
   }
-  await Promise.all(['./', './index.html'].map((path) => cache.put(path, response.clone())))
-  await pruneStaleAssets(cache, html)
+  const html = (await response.clone().text()).replace(/<!--[\s\S]*?-->/g, '')
+  // Vite가 만든 앱 문서만 허용한다. 오류 페이지나 링크만 있는 문서는 제외한다.
+  if (!/<div\s+id=["']app["']/i.test(html) ||
+      !/<script\b(?=[^>]*\stype=["']module["'])[^>]*\ssrc=["'](?:\.\/)?assets\/index-[\w-]+\.js["']/i.test(html)) {
+    throw new Error('Missing app entry')
+  }
+  const files = pageFiles(html)
+  const ready = []
+  const entry = html.match(/<script\b[^>]*\ssrc=["'](?:\.\/)?(assets\/index-[\w-]+\.js)["'][^>]*>/i)
+  const integrity = entry?.[0].match(/\sintegrity=["'](sha384-[A-Za-z0-9+/=]+)["']/i)?.[1]
+  for (const path of files) {
+    const url = new URL(path, ROOT).href
+    if (await cache.match(url)) continue
+    const asset = await fetch(url, { redirect: 'error', integrity: path === entry?.[1] ? integrity : undefined })
+    if (!(await validAsset(url, asset))) throw new Error('App asset unavailable')
+    ready.push([url, asset])
+  }
+  const current = await cache.match('./index.html')
+  const previous = current ? await current.text() : ''
+  for (const [url, asset] of ready) await cache.put(url, asset)
+  // 재시작에 쓰는 index.html을 마지막에 교체한다. 실패하면 이전 자산을 유지한다.
+  await cache.put('./', response.clone())
+  await cache.put('./index.html', response.clone())
+  // 먼저 열린 탭이 아직 이전 JS를 요청하지 않았을 수 있다. 동일 빌드의
+  // 반복 접속은 세대 교체가 아니므로 직전 세대도 그때까지 계속 남긴다.
+  const oldFiles = pageFiles(previous)
+  if (files.size !== oldFiles.size || [...files].some((file) => !oldFiles.has(file))) {
+    await pruneStaleAssets(cache, html + '\n' + previous)
+  }
+}
+
+// 시작 경로와 index.html은 같은 정적 문서다. 동시에 접속한 탭이 서로의
+// 진입 파일을 정리하지 않도록, 준비 중인 한 번의 갱신 결과를 복제해 보낸다.
+let pendingPage
+async function navigate(request) {
+  const cache = await caches.open(CACHE).catch(() => undefined)
+  if (!cache) return fetch(request)
+  let response
+  try {
+    response = await fetch(request)
+    await cachePage(cache, response)
+    return response
+  } catch (error) {
+    const saved = await cache.match('./index.html')
+    if (saved) return saved
+    if (response && (response.status !== 200 || error.name === 'QuotaExceededError')) return response
+    return new Response('게임을 불러올 수 없습니다. 연결을 확인하고 다시 열어 주세요.', {
+      status: 503, headers: { 'Content-Type': 'text/plain; charset=utf-8' },
+    })
+  }
 }
 
 /**
- * 이 HTML이 더는 참조하지 않는 자산을 캐시에서 지운다.
+ * 현재와 직전 HTML이 모두 참조하지 않는 자산을 캐시에서 지운다.
  *
  * 자산 파일명에 내용 해시가 붙어 배포마다 새 이름이 생기는데, 캐시 이름을
  * 그대로 두면 옛 번들이 계속 쌓인다 — `activate`의 정리는 **다른 이름의**
@@ -44,6 +111,8 @@ async function cachePage(cache, response) {
  * 해시가 붙지 않아 이름이 그대로이고 HTML에 참조가 없을 수도 있다.
  */
 async function pruneStaleAssets(cache, html) {
+  // v2 전환용 목록은 v3가 계속 보관해야 하는 현재 문서의 의존성이 아니다.
+  html = html.replace(/<script\s+data-v2-recovery\b[^>]*>[\s\S]*?<\/script>/gi, '')
   const referenced = new Set(Array.from(html.matchAll(/assets\/[\w.-]+/g), (m) => m[0]))
   // 참조를 하나도 못 찾으면 정리하지 않는다. 빈 응답·파싱 실패로 캐시를
   // 통째로 비우는 편보다 조금 쌓이는 편이 낫다.
@@ -69,14 +138,26 @@ async function pruneStaleAssets(cache, html) {
   }
 }
 
+// v2 탭도 활성화 직후부터 새 워커를 쓴다. 그 탭이 쓰는 해시 자산을 넘겨받되
+// 이전 문서 자체나 오류 응답으로 새 버전의 캐시를 덮어쓰지 않는다.
+async function retainV2Assets(cache) {
+  if (!(await caches.keys()).includes('ladder-quest-v2')) return
+  const old = await caches.open('ladder-quest-v2')
+  for (const { url } of await old.keys()) {
+    if (!url.startsWith(ROOT.href + 'assets/') || !/\.(js|css)$/.test(url) || await cache.match(url)) continue
+    const asset = await old.match(url)
+    if (asset && await validAsset(url, asset)) await cache.put(url, asset)
+  }
+}
+
 self.addEventListener('install', (event) => {
   event.waitUntil(
     caches
       .open(CACHE)
       .then(async (cache) => {
         const response = await fetch(ROOT.href, { cache: 'no-cache' })
-        if (response.status !== 200) throw new Error('App shell unavailable')
         await cachePage(cache, response)
+        await retainV2Assets(cache)
         await Promise.allSettled([cache.add('./manifest.webmanifest'), cache.add('./icon.svg')])
       })
       .then(() => self.skipWaiting()),
@@ -104,30 +185,23 @@ self.addEventListener('fetch', (event) => {
   // 확장 프로그램 등이 끼어들 때 워커가 개입할 이유가 없다.
   if (!request.url.startsWith(ROOT.href)) return
 
-  if (request.mode === 'navigate') {
-    event.respondWith(
-      fetch(request)
-        .then((response) => {
-          if (response.status === 200) {
-            const copy = response.clone()
-            event.waitUntil(caches.open(CACHE).then((cache) => cachePage(cache, copy)))
-          }
-          return response
-        })
-        .catch(() =>
-          caches.open(CACHE).then((cache) => cache.match('./index.html')),
-        ),
-    )
+  const path = new URL(request.url).pathname
+  if (path === ROOT.pathname || path === ROOT.pathname + 'index.html') {
+    if (request.mode !== 'navigate') return
+    pendingPage ??= navigate(request).finally(() => { pendingPage = undefined })
+    event.respondWith(pendingPage.then((response) => response.clone()))
     return
   }
+  if (request.mode === 'navigate') return
 
   event.respondWith(
-    caches.open(CACHE).then(async (cache) => {
+    caches.open(CACHE).catch(() => undefined).then(async (cache) => {
+      if (!cache) return fetch(request)
       const hit = await cache.match(request)
       if (hit !== undefined) return hit
-      return fetch(request).then((response) => {
+      return fetch(request).then(async (response) => {
         // 부분 응답·오류는 캐시하지 않는다. 다음에 다시 받는 편이 낫다.
-        if (response.ok && response.status === 200) {
+        if (await validAsset(request.url, response)) {
           const copy = response.clone()
           event.waitUntil(cache.put(request, copy))
         }
