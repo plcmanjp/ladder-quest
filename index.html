@@ -36,24 +36,47 @@
           ['./assets/index-E-D5w0M_.js', 'sha384-ZRc50bPUagz3a4/C+PT9mRyAtJomO+5jNByw0fhSzmr0xrTQ8rmxpSo3/XDV1gc9'],
           ['./assets/index-DnIOWlpY.js', 'sha384-jrID8KkZESudnlNw+baQW/5OuIDFhGT6O8KdKp81IKrOVif8oYyplulob0NBVL1o'],
         ]
+        const load = (src, integrity) => new Promise(resolve => {
+          const script = document.createElement('script')
+          script.type = 'module'
+          script.integrity = integrity
+          script.src = src
+          script.onload = () => resolve(true)
+          script.onerror = () => resolve(false)
+          document.head.append(script)
+        })
         try {
           const entry = document.querySelector('script[type="module"][src]')
-          if (!entry || !navigator.serviceWorker?.controller || !await caches.has('ladder-quest-v2')) return unavailable()
+          if (!entry) return unavailable()
+          // Android가 워커 등록을 잃어도 문서와 캐시가 남는 경우가 있다.
+          // 현재 문서가 지정한 파일만 바이트 단위로 대조한다. 이 경로에서는
+          // 상대 경로인 3D 모듈을 가져올 수 없으므로 기존 2D 대체 화면을 쓴다.
+          if (!navigator.serviceWorker?.controller) {
+            const dir = new URL('./assets/', location.href).href
+            if (!entry.src.startsWith(dir) || !/^index-[\w-]+\.js$/.test(entry.src.slice(dir.length)) ||
+                !/^sha384-[A-Za-z0-9+/]{64}$/.test(entry.integrity) ||
+                !await caches.has('ladder-quest-v3')) return unavailable()
+            const response = await (await caches.open('ladder-quest-v3')).match(entry.src)
+            if (!response || response.url !== entry.src || response.status !== 200 || response.redirected ||
+                !/^(?:text|application)\/javascript\s*(?:;|$)/i.test(response.headers.get('Content-Type'))) return unavailable()
+            const bytes = await response.arrayBuffer()
+            const digest = await crypto.subtle.digest('SHA-384', bytes)
+            if ('sha384-' + btoa(String.fromCharCode(...new Uint8Array(digest))) !== entry.integrity) return unavailable()
+            const src = URL.createObjectURL(new Blob([bytes], { type: 'text/javascript' }))
+            try {
+              if (!await load(src, entry.integrity) && !app.childElementCount) unavailable()
+            } finally {
+              URL.revokeObjectURL(src)
+            }
+            return
+          }
+          if (!await caches.has('ladder-quest-v2')) return unavailable()
           const cache = await caches.open('ladder-quest-v2')
           // v2가 200 오류 본문을 캐시했더라도 다음 온라인 방문에 다시 받을 수 있게 한다.
           if (entry.src.startsWith(new URL('./assets/index-', location.href).href)) await cache.delete(entry.src)
           for (const [src, integrity] of previous) {
             if (!await cache.match(src)) continue
-            const loaded = await new Promise(resolve => {
-              const script = document.createElement('script')
-              script.type = 'module'
-              script.src = src
-              script.integrity = integrity
-              script.onload = () => resolve(true)
-              script.onerror = () => resolve(false)
-              document.head.append(script)
-            })
-            if (loaded || app.childElementCount) return
+            if (await load(src, integrity) || app.childElementCount) return
           }
         } catch {}
         unavailable()
