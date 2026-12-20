@@ -20,7 +20,7 @@
     <title>Ladder Quest</title>
     <link rel="manifest" href="./manifest.webmanifest" />
     <link rel="icon" type="image/svg+xml" href="./icon.svg" />
-    <script type="module" crossorigin src="./assets/index-BW54bYqj.js" integrity="sha384-Sb2amVvJh7nqF0Mm3HgkHIZquko/aWQtbBzi2beh1nFRqPoxhlpM56suKR1V3JzX"></script>
+    <script type="module" crossorigin src="./assets/index-Bw1biM2u.js" integrity="sha384-IvE7AmebifEGJvjcIVHjEhbMV0uyeBygirFQWD8UR7qWjY9ll9g5XaoPV76e7v9p"></script>
   </head>
   <body>
     <div id="app"></div>
@@ -51,17 +51,25 @@
           // Android가 워커 등록을 잃어도 문서와 캐시가 남는 경우가 있다.
           // 현재 문서가 지정한 파일만 바이트 단위로 대조한다. 이 경로에서는
           // 상대 경로인 3D 모듈을 가져올 수 없으므로 기존 2D 대체 화면을 쓴다.
-          if (!navigator.serviceWorker?.controller) {
+          if (!navigator.serviceWorker?.controller || !await caches.has('ladder-quest-v2')) {
             const dir = new URL('./assets/', location.href).href
             if (!entry.src.startsWith(dir) || !/^index-[\w-]+\.js$/.test(entry.src.slice(dir.length)) ||
-                !/^sha384-[A-Za-z0-9+/]{64}$/.test(entry.integrity) ||
-                !await caches.has('ladder-quest-v3')) return unavailable()
-            const response = await (await caches.open('ladder-quest-v3')).match(entry.src)
-            if (!response || response.url !== entry.src || response.status !== 200 || response.redirected ||
-                !/^(?:text|application)\/javascript\s*(?:;|$)/i.test(response.headers.get('Content-Type'))) return unavailable()
-            const bytes = await response.arrayBuffer()
-            const digest = await crypto.subtle.digest('SHA-384', bytes)
-            if ('sha384-' + btoa(String.fromCharCode(...new Uint8Array(digest))) !== entry.integrity) return unavailable()
+                !/^sha384-[A-Za-z0-9+/]{64}$/.test(entry.integrity)) return unavailable()
+            let bytes
+            for (const name of ['ladder-quest-v3-recovery', 'ladder-quest-v3']) {
+              try {
+                if (!await caches.has(name)) continue
+                const response = await (await caches.open(name)).match(entry.src)
+                if (!response || response.url !== entry.src || response.status !== 200 || response.redirected ||
+                    !/^(?:text|application)\/javascript\s*(?:;|$)/i.test(response.headers.get('Content-Type'))) continue
+                const content = await response.arrayBuffer()
+                const digest = await crypto.subtle.digest('SHA-384', content)
+                if ('sha384-' + btoa(String.fromCharCode(...new Uint8Array(digest))) !== entry.integrity) continue
+                bytes = content
+                break
+              } catch {}
+            }
+            if (!bytes) return unavailable()
             const src = URL.createObjectURL(new Blob([bytes], { type: 'text/javascript' }))
             try {
               if (!await load(src, entry.integrity) && !app.childElementCount) unavailable()
@@ -70,7 +78,6 @@
             }
             return
           }
-          if (!await caches.has('ladder-quest-v2')) return unavailable()
           const cache = await caches.open('ladder-quest-v2')
           // v2가 200 오류 본문을 캐시했더라도 다음 온라인 방문에 다시 받을 수 있게 한다.
           if (entry.src.startsWith(new URL('./assets/index-', location.href).href)) await cache.delete(entry.src)

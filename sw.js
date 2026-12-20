@@ -10,7 +10,30 @@
 // 같은 출처에 있는 다른 Pages 앱의 캐시는 건드리지 않는다.
 
 const CACHE = 'ladder-quest-v3'
+const RECOVERY = CACHE + '-recovery'
 const ROOT = new URL('./', self.location.href)
+
+// Android 종료 후 open은 성공해도 해당 캐시의 모든 읽기가 UnknownError로
+// 실패할 수 있다. 원본은 건드리지 않고 이 게임에만 별도 캐시 하나를 쓴다.
+async function appCache() {
+  if (await caches.has(RECOVERY)) {
+    try {
+      const restored = await caches.open(RECOVERY)
+      // 갱신 도중 끊겨 진입 문서까지 저장하지 못했다면 기존 캐시가 우선이다.
+      if (await restored.match('./index.html')) return { cache: restored, alternate: CACHE }
+    } catch { /* 기존 캐시도 확인한다. */ }
+  }
+  try {
+    const cache = await caches.open(CACHE)
+    await cache.match('./index.html')
+    return { cache }
+  } catch (error) {
+    if (error.name !== 'UnknownError') throw error
+    const restored = await caches.open(RECOVERY)
+    await restored.match('./index.html')
+    return { cache: restored }
+  }
+}
 
 async function validAsset(url, response) {
   if (response.status !== 200 || response.redirected) return false
@@ -79,8 +102,9 @@ async function cachePage(cache, response) {
 // 진입 파일을 정리하지 않도록, 준비 중인 한 번의 갱신 결과를 복제해 보낸다.
 let pendingPage
 async function navigate(request) {
-  const cache = await caches.open(CACHE).catch(() => undefined)
-  if (!cache) return fetch(request)
+  const selected = await appCache().catch(() => undefined)
+  if (!selected) return fetch(request)
+  const { cache } = selected
   let response
   try {
     response = await fetch(request)
@@ -152,9 +176,8 @@ async function retainV2Assets(cache) {
 
 self.addEventListener('install', (event) => {
   event.waitUntil(
-    caches
-      .open(CACHE)
-      .then(async (cache) => {
+    appCache()
+      .then(async ({ cache }) => {
         const response = await fetch(ROOT.href, { cache: 'no-cache' })
         await cachePage(cache, response)
         await retainV2Assets(cache)
@@ -195,9 +218,16 @@ self.addEventListener('fetch', (event) => {
   if (request.mode === 'navigate') return
 
   event.respondWith(
-    caches.open(CACHE).catch(() => undefined).then(async (cache) => {
-      if (!cache) return fetch(request)
-      const hit = await cache.match(request)
+    appCache().catch(() => undefined).then(async (selected) => {
+      if (!selected) return fetch(request)
+      const { cache, alternate } = selected
+      let hit = await cache.match(request).catch(() => undefined)
+      // 복구 캐시가 일부 자산만 잃었다면 원래 캐시의 같은 요청을 찾는다.
+      if (hit === undefined && alternate && path.startsWith(ROOT.pathname + 'assets/')) {
+        try {
+          if (await caches.has(alternate)) hit = await (await caches.open(alternate)).match(request)
+        } catch { /* 원본도 읽지 못하면 기존 온라인 경로를 쓴다. */ }
+      }
       if (hit !== undefined) return hit
       return fetch(request).then(async (response) => {
         // 부분 응답·오류는 캐시하지 않는다. 다음에 다시 받는 편이 낫다.
