@@ -98,6 +98,82 @@ async function cachePage(cache, response) {
   }
 }
 
+// 3D를 한 번이라도 받아 둔 기기는 지금 문서가 부르는 3D 조각도 미리 받아 둔다
+// (ORDER-077). 조각은 처음 요청할 때만 저장하므로, 새 판으로 바뀐 뒤 라운드를
+// 열기 전에 오프라인이 되면 새 조각이 없어 2D로 진행했다. 3D를 쓴 적 없는 기기는
+// 지금처럼 받지 않는다(약 530 KB). 이미 있으면 아무것도 받지 않고, 실패해도 다음
+// 접속에서 다시 시도한다. 문서 응답은 이것을 기다리지 않고, 설치는 정해 둔 시간까지만
+// 기다린다. 어느 쪽도 이것 때문에 실패하지 않는다.
+//
+// 3D를 쓴 적이 있다는 것은 조각 자체가 아니라 `assets/` 밖의 표시로 기억한다.
+// 조각은 세대가 바뀌면 정리(pruneStaleAssets)되므로, 미리 받기가 한 번 실패한 채
+// 두 세대가 지나면 조각으로는 사용 이력을 알 수 없게 된다. 정리는 `assets/`만 지운다.
+// 지금 빌드는 3D 조각이 진입 파일 말고 다른 조각을 부르지 않는다.
+const SCENE_MARK = './scene3d-used'
+const SCENE_WAIT_MS = 15000
+
+function isScene(url) {
+  return /\/assets\/scene3d-[\w-]+\.js$/.test(new URL(url, ROOT).pathname)
+}
+
+function markScene(cache) {
+  return cache.put(SCENE_MARK, new Response('1', { headers: { 'Content-Type': 'text/plain' } }))
+}
+
+async function usedScene(cache, alternate) {
+  const holds = async (one) => Boolean(await one.match(SCENE_MARK)) ||
+    (await one.keys()).some(({ url }) => isScene(url))
+  if (await holds(cache)) return true
+  // 복구 캐시로 옮긴 직후에는 원래 캐시에만 이력이 있다.
+  if (!alternate) return false
+  try {
+    return await caches.has(alternate) && await holds(await caches.open(alternate))
+  } catch {
+    return false
+  }
+}
+
+// 확인을 마친 진입 파일. 같은 판에서 접속할 때마다 큰 진입 파일을 다시 읽지 않는다.
+let warmed
+async function prefetchScene(cache, alternate) {
+  if (!(await usedScene(cache, alternate))) return
+  if (!(await cache.match(SCENE_MARK))) await markScene(cache)
+  const page = await cache.match('./index.html')
+  if (!page) return
+  const html = (await page.text()).replace(/<!--[\s\S]*?-->/g, '')
+  const entry = html.match(/<script\b[^>]*\ssrc=["'](?:\.\/)?(assets\/index-[\w-]+\.js)["'][^>]*>/i)?.[1]
+  if (!entry) return
+  const entryUrl = new URL(entry, ROOT).href
+  if (warmed?.cache === cache && warmed.entry === entryUrl) return
+  const script = await cache.match(entryUrl)
+  if (!script) return
+  const names = new Set(Array.from((await script.text()).matchAll(/(?:\.\/|assets\/)(scene3d-[\w-]+\.js)/g), (m) => m[1]))
+  for (const name of names) {
+    const url = new URL('assets/' + name, ROOT).href
+    if (await cache.match(url)) continue
+    const response = await fetch(url, { redirect: 'error' })
+    if (!(await validAsset(url, response))) return
+    await cache.put(url, response)
+  }
+  warmed = { cache, entry: entryUrl }
+}
+
+// 여러 탭이 한꺼번에 열려도 한 번만 받는다.
+let pendingScene
+function warmScene() {
+  pendingScene ??= appCache()
+    .then(({ cache, alternate }) => prefetchScene(cache, alternate))
+    .catch(() => {})
+    .finally(() => { pendingScene = undefined })
+  return pendingScene
+}
+
+function within(ms, task) {
+  let timer
+  return Promise.race([task, new Promise((resolve) => { timer = setTimeout(resolve, ms) })])
+    .finally(() => clearTimeout(timer))
+}
+
 // 시작 경로와 index.html은 같은 정적 문서다. 동시에 접속한 탭이 서로의
 // 진입 파일을 정리하지 않도록, 준비 중인 한 번의 갱신 결과를 복제해 보낸다.
 let pendingPage
@@ -187,11 +263,12 @@ async function retainV2Assets(cache) {
 self.addEventListener('install', (event) => {
   event.waitUntil(
     appCache()
-      .then(async ({ cache }) => {
+      .then(async ({ cache, alternate }) => {
         const response = await fetch(ROOT.href, { cache: 'no-cache' })
         await cachePage(cache, response)
         await retainV2Assets(cache)
         await Promise.allSettled([cache.add('./manifest.webmanifest'), cache.add('./icon.svg')])
+        await within(SCENE_WAIT_MS, prefetchScene(cache, alternate).catch(() => {}))
       })
       .then(() => self.skipWaiting()),
   )
@@ -223,6 +300,7 @@ self.addEventListener('fetch', (event) => {
     if (request.mode !== 'navigate') return
     pendingPage ??= navigate(request).finally(() => { pendingPage = undefined })
     event.respondWith(pendingPage.then((response) => response.clone()))
+    event.waitUntil(pendingPage.then(warmScene, warmScene))
     return
   }
   if (request.mode === 'navigate') return
@@ -243,7 +321,7 @@ self.addEventListener('fetch', (event) => {
         // 부분 응답·오류는 캐시하지 않는다. 다음에 다시 받는 편이 낫다.
         if (await validAsset(request.url, response)) {
           const copy = response.clone()
-          event.waitUntil(cache.put(request, copy))
+          event.waitUntil(cache.put(request, copy).then(() => isScene(request.url) ? markScene(cache) : undefined))
         }
         return response
       })
