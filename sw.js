@@ -101,13 +101,23 @@ async function cachePage(cache, response) {
 // 시작 경로와 index.html은 같은 정적 문서다. 동시에 접속한 탭이 서로의
 // 진입 파일을 정리하지 않도록, 준비 중인 한 번의 갱신 결과를 복제해 보낸다.
 let pendingPage
+// 네비게이션 문서는 HTTP 캐시를 서버에 다시 확인하고 받는다 (ORDER-075). GitHub
+// Pages가 문서에 max-age=600을 붙여, 기본 모드로 받으면 직전에 연 브라우저가
+// 배포 뒤에도 최대 10분 옛 판을 연다. 바뀌지 않았으면 서버가 304로 답한다.
+// default가 아닌 모드는 브라우저가 고른 그대로 보낸다. 새로 고침(no-cache,
+// reload)은 이미 다시 확인하고, 뒤로 가기 같은 history 이동(force-cache)은
+// 브라우저가 일부러 옛 문서를 쓰려는 것이라 건드리지 않는다.
+function fetchPage(request) {
+  return request.cache === 'default' ? fetch(request, { cache: 'no-cache' }) : fetch(request)
+}
+
 async function navigate(request) {
   const selected = await appCache().catch(() => undefined)
-  if (!selected) return fetch(request)
+  if (!selected) return fetchPage(request)
   const { cache } = selected
   let response
   try {
-    response = await fetch(request)
+    response = await fetchPage(request)
     await cachePage(cache, response)
     return response
   } catch (error) {
